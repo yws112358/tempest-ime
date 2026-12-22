@@ -1,0 +1,51 @@
+name: Build PaladinsIME DLL
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+
+      - name: Build DLL
+        shell: msys2 {0}
+        run: |
+          mkdir -p dist
+          gcc -shared -O2 -m64 -Wall -Wextra \
+            -static -static-libgcc \
+            -o dist/PaladinsIME.dll \
+            src/ime.c src/chat.c \
+            -luser32 -lgdi32 -limm32 -lkernel32 -lshell32 -lwinhttp -lmsimg32
+
+      - name: Stage mod files
+        shell: msys2 {0}
+        run: |
+          cp ime.ini dist/ime.ini
+          mkdir -p dist/scripts
+          cp lua-paladins-chat/main.lua dist/scripts/main.lua
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: paladins-ime-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30

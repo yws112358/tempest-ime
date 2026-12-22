@@ -1,0 +1,41 @@
+# ---- 本地编译产物 ----
+dlls/
+dist/
+build/
+*.dll
+*.exe
+*.o
+*.obj
+*.a
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# ---- 打包产物 ----
+*.tempest
+
+# ---- 旧版说明（已被 README.md / README_EN.md 取代）----
+README.txt
+
+# ---- 本地备份 / 截图 / 调试目录 ----
+backup-*/
+.screenshots/
+simple-chat-scripts/
+
+# ---- 缓存 ----
+.cache/
+*.log
+*.tmp
+
+# ---- IDE / 编辑器 ----
+.vscode/
+.idea/
+*.code-workspace
+.clangd
+*.swp
+
+# ---- 系统文件 ----
+Thumbs.db
+desktop.ini
+.DS_Store

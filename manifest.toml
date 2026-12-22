@@ -1,0 +1,7 @@
+[mod]
+id = "paladins-ime"
+name = "Paladins IME (Chinese Input Fix)"
+version = "v0.1"
+
+[[mod.authors]]
+name = "yws112358"
