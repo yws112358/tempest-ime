@@ -1,8 +1,9 @@
-name: Build PaladinsIME DLL
+name: Build & Release PaladinsIME
 
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -12,7 +13,6 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -28,19 +28,19 @@ jobs:
       - name: Build DLL
         shell: msys2 {0}
         run: |
-          mkdir -p dist
+          mkdir -p dist/dlls/64 dist/scripts dist/files/ChaosGame/Config
           gcc -shared -O2 -m64 -Wall -Wextra \
             -static -static-libgcc \
-            -o dist/PaladinsIME.dll \
+            -o dist/dlls/64/PaladinsIME.dll \
             src/ime.c src/chat.c \
             -luser32 -lgdi32 -limm32 -lkernel32 -lshell32 -lwinhttp -lmsimg32
 
       - name: Stage mod files
         shell: msys2 {0}
         run: |
-          cp ime.ini dist/ime.ini
-          mkdir -p dist/scripts
+          cp ime.ini dist/files/ChaosGame/Config/ime.ini
           cp lua-paladins-chat/main.lua dist/scripts/main.lua
+          cp manifest.toml dist/manifest.toml
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -49,3 +49,53 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up MSYS2 MinGW-w64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+
+      - name: Build DLL
+        shell: msys2 {0}
+        run: |
+          mkdir -p package/dlls/64 package/scripts package/files/ChaosGame/Config
+          gcc -shared -O2 -m64 -Wall -Wextra \
+            -static -static-libgcc \
+            -o package/dlls/64/PaladinsIME.dll \
+            src/ime.c src/chat.c \
+            -luser32 -lgdi32 -limm32 -lkernel32 -lshell32 -lwinhttp -lmsimg32
+          cp ime.ini package/files/ChaosGame/Config/ime.ini
+          cp lua-paladins-chat/main.lua package/scripts/main.lua
+
+      - name: Generate manifest and pack .tempest
+        shell: pwsh
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python scripts/pack_tempest.py "$env:VERSION"
+          Get-ChildItem *.tempest
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: .github/release-notes.md
+          draft: false
+          prerelease: false
+          files: |
+            paladins-ime-*.tempest
+            package/dlls/64/PaladinsIME.dll
+            package/files/ChaosGame/Config/ime.ini
+            package/scripts/main.lua
