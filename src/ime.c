@@ -109,15 +109,36 @@ static const WCHAR *kPanelClass = L"PaladinsIME_Chat";
 static CRITICAL_SECTION g_trLock;
 static BOOL  g_trEnabled  = TRUE;
 /* 翻译后端：0=Google translateHtml(原版) 1=DeepL 2=百度 3=Google v2 4=Microsoft Azure
- * 可用 ini [translate] provider=google|deepl|baidu|microsoft|googlev2 配置；
+ * 5=Google 免费 web(translate_a/single, 无需key) 6=Microsoft Edge 免费(无需key)
+ * 7=Volcengine CRX 免费(无需key)
+ * 可用 ini [translate] provider=google|deepl|baidu|microsoft|googlev2
+ *                   |googlefree|msfree|volcfree 配置；
  * 不配时按 url/key 自动识别，识别不出用 google（原版行为）。 */
-enum { TR_GOOGLE = 0, TR_DEEPL = 1, TR_BAIDU = 2, TR_GOOGLEV2 = 3, TR_MICROSOFT = 4 };
+enum { TR_GOOGLE = 0, TR_DEEPL = 1, TR_BAIDU = 2, TR_GOOGLEV2 = 3, TR_MICROSOFT = 4,
+       TR_GOOGLEFREE = 5, TR_MSFREE = 6, TR_VOLCFREE = 7 };
 static int   g_trProvider = TR_GOOGLE;
 static WCHAR g_trKeyW[128]  = L"AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520";
 static WCHAR g_trAppIdW[128] = L"";   /* 百度 appid */
 static WCHAR g_trRegionW[64] = L"";   /* Microsoft Azure 区域，如 eastus */
 static WCHAR g_trUrlW[512]  = L"https://translate-pa.googleapis.com/v1/translateHtml";
 static DWORD g_trTimeoutMs  = 12000;
+/* 当前生效的 provider key（如 "googlefree"/"deepl"/"microsoft"），
+ * Lua 快照里回写，用于界面高亮下拉项；切换时实时更新并写回 ini。 */
+static WCHAR g_trActiveKeyW[40] = L"google";
+
+/* ---- 翻译接口候选列表（供 Lua 下拉菜单）----
+ * 来源：3 个内置免费接口（永远可用）+ ini [translate] providers= 行列出的接口。
+ * 每个候选标记是否需要 api-key，以及当前 ini 是否已填 key（没填=不可用）。 */
+#define TR_PROVIDERS_MAX 12
+typedef struct {
+    WCHAR key[32];        /* 机器 key：googlefree/msfree/volcfree/google/deepl/baidu/microsoft/googlev2 */
+    WCHAR label[64];      /* 界面显示名 */
+    BOOL  needKey;        /* 该接口是否需要 api-key */
+    BOOL  filled;         /* ini 是否已填 key（needKey=TRUE 且 key 非空才算可用） */
+} TrProviderEntry;
+static TrProviderEntry g_trProviders[TR_PROVIDERS_MAX];
+static int   g_trProviderCount = 0;
+static CRITICAL_SECTION g_trListLock;
 /* Tab 翻译默认 auto→en，让 Google 自动识别源语言（兼容俄语/葡语/西语等） */
 static WCHAR g_trFromW[16]  = L"auto";
 static WCHAR g_trToW[16]    = L"en";
@@ -288,6 +309,218 @@ static BOOL IniLooksConfigured(const WCHAR *path)
     return FALSE;
 }
 
+/* ------------------------------------------------------------------ */
+/* 翻译接口 key ↔ 枚举 映射 + 候选列表构建                              */
+/* ------------------------------------------------------------------ */
+
+/* 前向声明：ApplyTrProviderKey 会调用 LoadPlatformConfig 加载对应平台的 url/key */
+static void LoadPlatformConfig(const WCHAR *provKey);
+
+/* 把 provider 机器 key（如 "googlefree"/"deepl"）转成枚举 + 同时设置
+ * g_trActiveKeyW。返回 FALSE 表示未识别的 key。
+ * 注意：内置免费接口（googlefree/msfree/volcfree）不读 ini 的 url/key，
+ *       URL 与请求格式硬编码在 TranslateChunkAs / HttpPostJson 里。 */
+static BOOL ApplyTrProviderKey(const WCHAR *key)
+{
+    if (!key || !key[0]) return FALSE;
+    /* 统一小写比对，同时记录原始 key 到 g_trActiveKeyW */
+    WCHAR lk[40];
+    wcsncpy(lk, key, 39); lk[39] = 0;
+    for (WCHAR *p = lk; *p; ++p) *p = (WCHAR)towlower(*p);
+
+    if (!wcscmp(lk, L"googlefree") || !wcscmp(lk, L"google_free")) {
+        g_trProvider = TR_GOOGLEFREE;
+        wcsncpy(g_trActiveKeyW, L"googlefree", 39);
+    } else if (!wcscmp(lk, L"msfree") || !wcscmp(lk, L"microsoft_free")) {
+        g_trProvider = TR_MSFREE;
+        wcsncpy(g_trActiveKeyW, L"msfree", 39);
+    } else if (!wcscmp(lk, L"volcfree") || !wcscmp(lk, L"volcengine_free")) {
+        g_trProvider = TR_VOLCFREE;
+        wcsncpy(g_trActiveKeyW, L"volcfree", 39);
+    } else if (!wcscmp(lk, L"google")) {
+        g_trProvider = TR_GOOGLE;
+        wcsncpy(g_trActiveKeyW, L"google", 39);
+    } else if (!wcscmp(lk, L"deepl")) {
+        g_trProvider = TR_DEEPL;
+        wcsncpy(g_trActiveKeyW, L"deepl", 39);
+    } else if (!wcscmp(lk, L"baidu")) {
+        g_trProvider = TR_BAIDU;
+        wcsncpy(g_trActiveKeyW, L"baidu", 39);
+    } else if (!wcscmp(lk, L"microsoft") || !wcscmp(lk, L"azure")) {
+        g_trProvider = TR_MICROSOFT;
+        wcsncpy(g_trActiveKeyW, L"microsoft", 39);
+    } else if (!wcscmp(lk, L"googlev2") || !wcscmp(lk, L"google_v2")) {
+        g_trProvider = TR_GOOGLEV2;
+        wcsncpy(g_trActiveKeyW, L"googlev2", 39);
+    } else {
+        return FALSE;
+    }
+    g_trActiveKeyW[39] = 0;
+
+    /* 切换后加载该平台的 url/key/appid/region（内置免费接口 url 硬编码） */
+    LoadPlatformConfig(g_trActiveKeyW);
+    return TRUE;
+}
+
+/* 某个 key 是否需要 api-key（内置免费接口不需要）。 */
+static BOOL TrProviderNeedKey(const WCHAR *lk)
+{
+    if (!wcscmp(lk, L"googlefree") || !wcscmp(lk, L"msfree") ||
+        !wcscmp(lk, L"volcfree")) return FALSE;
+    return TRUE;
+}
+
+/* 按平台前缀读 ini 的 url/key/appid/region 到全局。
+ * 每个平台用专属 key 名（deepl_url=/deepl_key=/baidu_appid=/microsoft_region= 等），
+ * 这样 BuildTrProviderList 能精确判断每个平台是否填了 key。
+ * 内置免费接口（googlefree/msfree/volcfree）url 硬编码，不读 ini。 */
+static void LoadPlatformConfig(const WCHAR *provKey)
+{
+    WCHAR lk[40];
+    wcsncpy(lk, provKey, 39); lk[39] = 0;
+    for (WCHAR *p = lk; *p; ++p) *p = (WCHAR)towlower(*p);
+
+    /* 先清空全局，避免上一个平台的配置残留 */
+    g_trUrlW[0] = 0; g_trKeyW[0] = 0; g_trAppIdW[0] = 0; g_trRegionW[0] = 0;
+
+    /* 内置免费接口：url 硬编码，无需读 ini */
+    if (!wcscmp(lk, L"googlefree")) {
+        wcscpy(g_trUrlW, L"https://translate.googleapis.com/translate_a/single");
+        return;
+    }
+    if (!wcscmp(lk, L"msfree")) {
+        wcscpy(g_trUrlW, L"https://edge.microsoft.com/translate/translatetext");
+        return;
+    }
+    if (!wcscmp(lk, L"volcfree")) {
+        wcscpy(g_trUrlW, L"https://translate.volcengine.com/crx/translate/v1/");
+        return;
+    }
+
+    /* 各平台专属前缀 */
+    const WCHAR *pfx = NULL;
+    if      (!wcscmp(lk, L"google"))    pfx = L"google_";
+    else if (!wcscmp(lk, L"deepl"))     pfx = L"deepl_";
+    else if (!wcscmp(lk, L"baidu"))     pfx = L"baidu_";
+    else if (!wcscmp(lk, L"microsoft")) pfx = L"microsoft_";
+    else if (!wcscmp(lk, L"googlev2") || !wcscmp(lk, L"google_v2")) pfx = L"googlev2_";
+    else return;
+
+    /* 读 {pfx}url / {pfx}key / {pfx}appid / {pfx}region */
+    WCHAR kn[48];
+    _snwprintf(kn, 48, L"%lsurl", pfx);
+    GetPrivateProfileStringW(L"translate", kn, L"", g_trUrlW, 511, g_iniPath);
+    _snwprintf(kn, 48, L"%lskey", pfx);
+    GetPrivateProfileStringW(L"translate", kn, L"", g_trKeyW, 127, g_iniPath);
+    _snwprintf(kn, 48, L"%lsappid", pfx);
+    GetPrivateProfileStringW(L"translate", kn, L"", g_trAppIdW, 127, g_iniPath);
+    _snwprintf(kn, 48, L"%lsregion", pfx);
+    GetPrivateProfileStringW(L"translate", kn, L"", g_trRegionW, 63, g_iniPath);
+
+    /* google 平台给个默认 url/key（原版内置），若 ini 没填则用默认 */
+    if (!wcscmp(lk, L"google")) {
+        if (!g_trUrlW[0]) wcscpy(g_trUrlW, L"https://translate-pa.googleapis.com/v1/translateHtml");
+        if (!g_trKeyW[0]) wcscpy(g_trKeyW, L"AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520");
+    }
+}
+
+/* 构建候选接口列表：永远内置 3 个免费接口，再解析 ini providers= 行
+ * 列出的额外接口（deepl/baidu/microsoft/googlev2/google 等）。
+ * providers 行格式：providers=deepl,baidu,microsoft,googlev2
+ * 每个列出的接口：读对应 ini 的 url/key/appid 判断是否"已填"。 */
+static void BuildTrProviderList(void)
+{
+    EnterCriticalSection(&g_trListLock);
+    g_trProviderCount = 0;
+
+    /* 1) 内置免费接口（永远可用，无需 key） */
+    static const struct { const WCHAR *key; const WCHAR *label; BOOL needKey; } builtin[] = {
+        { L"googlefree", L"Google 免费 (网络受限)", FALSE },
+        { L"msfree",     L"Microsoft 免费",       FALSE },
+        { L"volcfree",   L"Volcengine 免费",       FALSE },
+    };
+    for (int i = 0; i < 3 && g_trProviderCount < TR_PROVIDERS_MAX; ++i) {
+        TrProviderEntry *e = &g_trProviders[g_trProviderCount++];
+        wcsncpy(e->key, builtin[i].key, 31); e->key[31] = 0;
+        wcsncpy(e->label, builtin[i].label, 63); e->label[63] = 0;
+        e->needKey = builtin[i].needKey;
+        e->filled = TRUE;   /* 内置接口永远视为已就绪 */
+    }
+
+    /* 2) ini providers= 行列出的额外接口 */
+    WCHAR provList[512] = L"";
+    GetPrivateProfileStringW(L"translate", L"providers", L"", provList, 511, g_iniPath);
+    WCHAR *ctx = NULL;
+    WCHAR *tok = wcstok(provList, L", \t", &ctx);
+    while (tok && g_trProviderCount < TR_PROVIDERS_MAX) {
+        /* 跳过已存在的（避免和内置重复） */
+        BOOL dup = FALSE;
+        for (int i = 0; i < g_trProviderCount; ++i) {
+            if (!_wcsicmp(g_trProviders[i].key, tok)) { dup = TRUE; break; }
+        }
+        if (!dup) {
+            /* 机器 key 归一化到小写 */
+            WCHAR lk[40];
+            wcsncpy(lk, tok, 39); lk[39] = 0;
+            for (WCHAR *p = lk; *p; ++p) *p = (WCHAR)towlower(*p);
+
+            /* 显示名映射 */
+            const WCHAR *label = lk;
+            if      (!wcscmp(lk, L"google"))    label = L"Google (translateHtml)";
+            else if (!wcscmp(lk, L"deepl"))     label = L"DeepL";
+            else if (!wcscmp(lk, L"baidu"))     label = L"百度翻译";
+            else if (!wcscmp(lk, L"microsoft") || !wcscmp(lk, L"azure")) label = L"Microsoft Azure";
+            else if (!wcscmp(lk, L"googlev2") || !wcscmp(lk, L"google_v2")) label = L"Google Cloud v2";
+
+            TrProviderEntry *e = &g_trProviders[g_trProviderCount++];
+            wcsncpy(e->key, lk, 31); e->key[31] = 0;
+            wcsncpy(e->label, label, 63); e->label[63] = 0;
+            e->needKey = TrProviderNeedKey(lk);
+
+            /* 判断"已填"：读该平台专属 key 名，不依赖全局 g_trKeyW。
+             * 内置免费接口不需要 key；其他平台必须 key 非空。
+             * 百度额外要求 appid。 */
+            e->filled = TRUE;
+            if (e->needKey) {
+                const WCHAR *pfx = NULL;
+                WCHAR kn[48], val[128] = L"";
+                if      (!wcscmp(lk, L"google"))    pfx = L"google_";
+                else if (!wcscmp(lk, L"deepl"))     pfx = L"deepl_";
+                else if (!wcscmp(lk, L"baidu"))     pfx = L"baidu_";
+                else if (!wcscmp(lk, L"microsoft")) pfx = L"microsoft_";
+                else if (!wcscmp(lk, L"googlev2"))  pfx = L"googlev2_";
+                if (pfx) {
+                    _snwprintf(kn, 48, L"%lskey", pfx);
+                    GetPrivateProfileStringW(L"translate", kn, L"", val, 127, g_iniPath);
+                    /* google 平台有内置默认 key，ini 没填也视为已填 */
+                    if (!val[0] && wcscmp(lk, L"google") != 0) e->filled = FALSE;
+                    /* 占位符防御：若 key 是"这里填xxx/你的xxx"这类模板文字，视为未填。
+                     * 避免用户把 ini 里的示例占位符当真 key 用，导致下拉显示可用但请求必败。 */
+                    if (e->filled && wcscmp(lk, L"google") != 0) {
+                        if (wcsstr(val, L"这里填") || wcsstr(val, L"你的") ||
+                            wcsstr(val, L"在这里") || wcsstr(val, L"请填写")) {
+                            e->filled = FALSE;
+                        }
+                    }
+                    if (!wcscmp(lk, L"baidu")) {
+                        _snwprintf(kn, 48, L"%lsappid", pfx);
+                        WCHAR appid[128] = L"";
+                        GetPrivateProfileStringW(L"translate", kn, L"", appid, 127, g_iniPath);
+                        if (!appid[0]) e->filled = FALSE;
+                        /* 百度 appid 占位符防御 */
+                        if (e->filled && (wcsstr(appid, L"这里填") || wcsstr(appid, L"你的"))) {
+                            e->filled = FALSE;
+                        }
+                    }
+                }
+            }
+        }
+        tok = wcstok(NULL, L", \t", &ctx);
+    }
+
+    LeaveCriticalSection(&g_trListLock);
+}
+
 static void LoadConfig(void)
 {
     WCHAR dllPath[MAX_PATH], exePath[MAX_PATH], path[768], buf[768];
@@ -353,36 +586,24 @@ static void LoadConfig(void)
 
     r = GetPrivateProfileIntW(L"translate", L"enabled", 0xFFFFFFFF, path);
     if (r != 0xFFFFFFFF) g_trEnabled = (r != 0);
-    CfgStr(L"translate", L"key",  g_trKeyW,  128, L"AIzaSyATBXajvzQLTDHEQbcpq0Ihe0vWDHmO520");
-    CfgStr(L"translate", L"appid", g_trAppIdW, 128, L"");   /* 百度 appid */
-    CfgStr(L"translate", L"region", g_trRegionW, 64, L"");  /* Microsoft Azure region */
     CfgStr(L"translate", L"from", g_trFromW, 16,  L"auto");
     CfgStr(L"translate", L"to",   g_trToW,   16,  L"en");
-    CfgStr(L"translate", L"url", g_trUrlW, 512,
-           L"https://translate-pa.googleapis.com/v1/translateHtml");
     g_trTimeoutMs = (DWORD)CfgInt(L"translate", L"timeout_ms", 12000, 1000, 60000);
 
-    /* provider：显式配置优先；否则按 url 自动识别 */
+    /* provider：显式配置优先；否则按 url 自动识别。
+     * provider 决定后，由 LoadPlatformConfig 读该平台专属 url/key/appid/region。 */
     {
         WCHAR prov[32] = L"";
         CfgStr(L"translate", L"provider", prov, 32, L"");
-        if (_wcsicmp(prov, L"deepl") == 0)                    g_trProvider = TR_DEEPL;
-        else if (_wcsicmp(prov, L"baidu") == 0)               g_trProvider = TR_BAIDU;
-        else if (_wcsicmp(prov, L"microsoft") == 0 ||
-                 _wcsicmp(prov, L"azure") == 0)               g_trProvider = TR_MICROSOFT;
-        else if (_wcsicmp(prov, L"googlev2") == 0 ||
-                 _wcsicmp(prov, L"google_v2") == 0)           g_trProvider = TR_GOOGLEV2;
-        else if (_wcsicmp(prov, L"google") == 0)              g_trProvider = TR_GOOGLE;
-        else {
-            /* 自动识别：按 url 关键字判断 */
-            if (wcsstr(g_trUrlW, L"deepl"))                   g_trProvider = TR_DEEPL;
-            else if (wcsstr(g_trUrlW, L"microsofttranslator") ||
-                     wcsstr(g_trUrlW, L"api.cognitive.microsoft.com")) g_trProvider = TR_MICROSOFT;
-            else if (wcsstr(g_trUrlW, L"baidu") ||
-                     wcsstr(g_trUrlW, L"fanyi"))               g_trProvider = TR_BAIDU;
-            else if (wcsstr(g_trUrlW, L"translate.googleapis.com/v2") ||
-                     wcsstr(g_trUrlW, L"translation.googleapis.com")) g_trProvider = TR_GOOGLEV2;
-            else                                              g_trProvider = TR_GOOGLE;
+        if (prov[0]) {
+            /* 显式 provider=xxx：用统一的 key→枚举映射 + 加载对应平台配置 */
+            if (!ApplyTrProviderKey(prov)) {
+                /* 未识别的 provider：回退到 google（原版行为） */
+                ApplyTrProviderKey(L"google");
+            }
+        } else {
+            /* 没配 provider：默认用 msfree（国内最稳的免费接口） */
+            ApplyTrProviderKey(L"msfree");
         }
     }
 
@@ -405,6 +626,9 @@ static void LoadConfig(void)
     /* ImGui(ImGui 坐标=游戏客户区坐标) → 顶层 EDIT(屏幕坐标) 需要 ClientToScreen。
      * 默认开启；只有极少数 ImGui 直接给屏幕坐标的构建才设 0。 */
     g_luaEditScreenCoords = GetPrivateProfileIntW(L"ui", L"edit_screen_coords", 0, path) != 0;
+
+    /* 构建候选接口列表（内置 3 个免费 + ini providers= 行列出的），供 Lua 下拉 */
+    BuildTrProviderList();
 }
 
 /* ------------------------------------------------------------------ */
@@ -803,9 +1027,13 @@ static char *HttpPostJson(const char *body, DWORD bodyLen, const WCHAR *urlOverr
     uc.lpszHostName = host; uc.dwHostNameLength = 255;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
     uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2047;
-    if (!WinHttpCrackUrl(useUrl, 0, 0, &uc) || !host[0]) goto done;
+    if (!WinHttpCrackUrl(useUrl, 0, 0, &uc) || !host[0]) {
+        ChatLog(L"TRANSLATE FAIL: crack url: %ls", useUrl); goto done;
+    }
     if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
-    else if (uc.nScheme != INTERNET_SCHEME_HTTP) goto done;
+    else if (uc.nScheme != INTERNET_SCHEME_HTTP) {
+        ChatLog(L"TRANSLATE FAIL: bad scheme: %ls", useUrl); goto done;
+    }
     wcscpy(fullPath, path[0] ? path : L"/");
     if (extra[0]) wcscat(fullPath, extra);
 
@@ -855,6 +1083,15 @@ static char *HttpPostJson(const char *body, DWORD bodyLen, const WCHAR *urlOverr
                 APPEND_STR(g_trRegionW);
             }
             break;
+        case TR_MSFREE:
+            /* 免费内置接口：只需要 JSON Content-Type，无认证头 */
+            APPEND_LIT(L"Content-Type: application/json\r\n");
+            break;
+        case TR_VOLCFREE:
+            /* 免费内置接口：只需要 JSON Content-Type。
+             * 实测加 Origin/Referer 头会导致 Internal Server Error，不能加。 */
+            APPEND_LIT(L"Content-Type: application/json\r\n");
+            break;
         case TR_GOOGLEV2:
             APPEND_LIT(L"Content-Type: application/json\r\n");
             APPEND_LIT(L"X-Goog-API-Key: ");
@@ -874,6 +1111,96 @@ static char *HttpPostJson(const char *body, DWORD bodyLen, const WCHAR *urlOverr
                                            (LPVOID)body, bodyLen, bodyLen, 0);
             if (!sent) goto done;
         }
+    }
+    if (!WinHttpReceiveResponse(hRequest, NULL)) {
+        ChatLog(L"TRANSLATE FAIL: recv response (err=%lu)", GetLastError());
+        goto done;
+    }
+
+    {
+        DWORD status = 0, sz = sizeof(status);
+        if (!WinHttpQueryHeaders(hRequest,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz,
+                WINHTTP_NO_HEADER_INDEX)) {
+            ChatLog(L"TRANSLATE FAIL: query status headers");
+            goto done;
+        }
+        if (status != 200) {
+            ChatLog(L"TRANSLATE FAIL: http %lu (url=%ls)", status, useUrl);
+            goto done;
+        }
+    }
+
+    {
+        size_t cap = 16384, len = 0;
+        resp = (char*)malloc(cap + 1);
+        if (!resp) goto done;
+        for (;;) {
+            DWORD avail = 0;
+            if (!WinHttpQueryDataAvailable(hRequest, &avail)) { free(resp); resp = NULL; goto done; }
+            if (avail == 0) break;
+            if (len + avail > cap) {
+                char *nr;
+                cap = (len + avail) * 2;
+                nr = (char*)realloc(resp, cap + 1);
+                if (!nr) { free(resp); resp = NULL; goto done; }
+                resp = nr;
+            }
+            {
+                DWORD got = 0;
+                if (!WinHttpReadData(hRequest, resp + len, avail, &got)) { free(resp); resp = NULL; goto done; }
+                len += got;
+                if (got == 0) break;
+            }
+        }
+        resp[len] = 0;
+    }
+done:
+    if (hRequest) WinHttpCloseHandle(hRequest);
+    if (hConnect) WinHttpCloseHandle(hConnect);
+    if (hSession) WinHttpCloseHandle(hSession);
+    return resp;
+}
+
+/* GET 请求（用于 Google 免费 web 接口 translate_a/single，无需 body）。
+ * url 需已包含完整 query string（from/to/q 已 URL encode）。 */
+static char *HttpGetJson(const WCHAR *url)
+{
+    char *resp = NULL;
+    HINTERNET hSession = NULL, hConnect = NULL, hRequest = NULL;
+    WCHAR host[256] = L"", path[2048] = L"", extra[2048] = L"", fullPath[4096] = L"";
+    URL_COMPONENTS uc = {0};
+    DWORD flags = 0;
+
+    uc.dwStructSize = sizeof(uc);
+    uc.lpszHostName = host; uc.dwHostNameLength = 255;
+    uc.lpszUrlPath = path; uc.dwUrlPathLength = 2047;
+    uc.lpszExtraInfo = extra; uc.dwExtraInfoLength = 2047;
+    if (!WinHttpCrackUrl(url, 0, 0, &uc) || !host[0]) goto done;
+    if (uc.nScheme == INTERNET_SCHEME_HTTPS) flags |= WINHTTP_FLAG_SECURE;
+    else if (uc.nScheme != INTERNET_SCHEME_HTTP) goto done;
+    wcscpy(fullPath, path[0] ? path : L"/");
+    if (extra[0]) wcscat(fullPath, extra);
+
+    hSession = WinHttpOpen(L"PaladinsIME/1.0",
+                           WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                           WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) goto done;
+    WinHttpSetTimeouts(hSession, g_trTimeoutMs, g_trTimeoutMs,
+                       g_trTimeoutMs, g_trTimeoutMs);
+    hConnect = WinHttpConnect(hSession, host, uc.nPort, 0);
+    if (!hConnect) goto done;
+    hRequest = WinHttpOpenRequest(hConnect, L"GET", fullPath,
+                                  NULL, WINHTTP_NO_REFERER,
+                                  WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) goto done;
+
+    /* 免费 Google 接口不需要任何认证头，只加 Accept。 */
+    {
+        WCHAR hdrs[256] = L"Accept: application/json\r\n";
+        if (!WinHttpSendRequest(hRequest, hdrs, (DWORD)-1L,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) goto done;
     }
     if (!WinHttpReceiveResponse(hRequest, NULL)) goto done;
 
@@ -1094,6 +1421,13 @@ static char *JsonKeyString(const char *json, const char *key)
     }
 }
 
+static BOOL HasCJK(const WCHAR *s)
+{
+    for (; *s; ++s)
+        if (*s >= 0x2E80 && *s <= 0x9FFF) return TRUE;
+    return FALSE;
+}
+
 static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
                               const WCHAR *fromW, const WCHAR *toW)
 {
@@ -1129,6 +1463,19 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
     if (prov == TR_GOOGLEV2 && _stricmp(fromA, "auto") == 0) fromA[0] = 0;
     /* Microsoft：auto 用空 sourceLanguage，中文 zh-CN 保持 */
     if (prov == TR_MICROSOFT && _stricmp(fromA, "auto") == 0) fromA[0] = 0;
+    /* Microsoft Edge 免费：auto 留空（在 URL query 里 from=） */
+    if (prov == TR_MSFREE && _stricmp(fromA, "auto") == 0) fromA[0] = 0;
+    /* Google 免费 web：auto 用 "auto" 即可（不省略），zh-CN 保持 */
+    /* Volcengine CRX 端点不支持 auto 自动检测（实测返回 not_lang 不翻译）：
+     * 从文本内容判断源语言——含 CJK 字符当 zh，否则当 en。 */
+    if (prov == TR_VOLCFREE && _stricmp(fromA, "auto") == 0) {
+        if (HasCJK(srcW)) strcpy(fromA, "zh");
+        else strcpy(fromA, "en");
+    }
+    /* Volcengine 目标语言归一化：zh-CN → zh */
+    if (prov == TR_VOLCFREE && (_stricmp(toA, "zh-CN") == 0 || _stricmp(toA, "zh_CN") == 0)) {
+        strcpy(toA, "zh");
+    }
 
     utf8 = Utf8FromWide(srcW);
     if (!utf8) goto done;
@@ -1228,6 +1575,77 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
             *q = 0;
         }
         useUrl = urlBuf;
+    } else if (prov == TR_MSFREE) {
+        /* Microsoft Edge 免费端点（无需 key）：
+         * POST https://edge.microsoft.com/translate/translatetext?from=&to=&isEnterpriseClient=false
+         * Body = 纯字符串数组 ["文本"]，Content-Type: application/json
+         * from 留空表示自动检测。 */
+        jesc = JsonEscapeUtf8(utf8);
+        if (!jesc) goto done;
+        {
+            size_t need = strlen(jesc) + 32;
+            body = (char*)malloc(need);
+            if (!body) goto done;
+            snprintf(body, need, "[\"%s\"]", jesc);
+        }
+        {
+            WCHAR *q = urlBuf;
+            size_t n;
+            WCHAR fromW[16] = L"", toW[16] = L"";
+            /* from=auto 时留空字符串 */
+            if (_stricmp(fromA, "auto") != 0)
+                MultiByteToWideChar(CP_ACP, 0, fromA, -1, fromW, 16);
+            MultiByteToWideChar(CP_ACP, 0, toA, -1, toW, 16);
+#define URL_APPEND(s) do { const WCHAR *_s = (s); n = wcslen(_s); \
+                           memcpy(q, _s, n * sizeof(WCHAR)); q += n; } while (0)
+            URL_APPEND(L"https://edge.microsoft.com/translate/translatetext?from=");
+            URL_APPEND(fromW);
+            URL_APPEND(L"&to=");
+            URL_APPEND(toW);
+            URL_APPEND(L"&isEnterpriseClient=false");
+#undef URL_APPEND
+            *q = 0;
+        }
+        useUrl = urlBuf;
+    } else if (prov == TR_VOLCFREE) {
+        /* Volcengine CRX 免费端点（无需 key）：
+         * POST https://translate.volcengine.com/crx/translate/v1/
+         * Body = {"source_language":"auto","target_language":"en","text":"..."}
+         * 注意：末尾必须有斜杠，否则 307 重定向到带斜杠的地址，WinHTTP 不跟随。 */
+        jesc = JsonEscapeUtf8(utf8);
+        if (!jesc) goto done;
+        {
+            size_t need = strlen(jesc) + 128;
+            body = (char*)malloc(need);
+            if (!body) goto done;
+            snprintf(body, need,
+                     "{\"source_language\":\"%s\",\"target_language\":\"%s\",\"text\":\"%s\"}",
+                     fromA, toA, jesc);
+        }
+        useUrl = (WCHAR*)L"https://translate.volcengine.com/crx/translate/v1/";
+    } else if (prov == TR_GOOGLEFREE) {
+        /* Google 免费 web 接口（无需 key）：
+         * GET https://translate.googleapis.com/translate_a/single
+         *       ?client=gtx&dt=t&dj=1&ie=UTF-8&sl={from}&tl={to}&q={text}
+         * 走 GET，不走 body/HttpPostJson。
+         * 注意：此接口在国内网络受限，用户自行评估。 */
+        char *qenc = UrlEncode(utf8);
+        if (!qenc) goto done;
+        {
+            WCHAR urlW[1024];
+            char urlA[1024];
+            snprintf(urlA, sizeof(urlA),
+                     "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t&dj=1&ie=UTF-8&sl=%s&tl=%s&q=%s",
+                     fromA, toA, qenc);
+            MultiByteToWideChar(CP_UTF8, 0, urlA, -1, urlW, 1024);
+            resp = HttpGetJson(urlW);
+            free(qenc);
+            if (!resp) goto done;
+            /* 响应是 {"sentences":[{"trans":"译文"},...,"src":"en"...]} */
+            joined = JsonKeyString(resp, "trans");
+            if (!joined || !joined[0]) goto done;
+            goto parsed;   /* 跳过下面的 POST 路径与通用解析 */
+        }
     }
 
     resp = HttpPostJson(body, (DWORD)strlen(body), useUrl);
@@ -1241,9 +1659,18 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
         joined = JsonKeyString(resp, "dst");
     } else if (prov == TR_MICROSOFT) {
         joined = JsonKeyString(resp, "text");   /* [{"translations":[{"text":"..."}]}] */
+    } else if (prov == TR_MSFREE) {
+        /* 响应是 [{"translations":[{"text":"...","to":"en"}]}] */
+        joined = JsonKeyString(resp, "text");
+    } else if (prov == TR_VOLCFREE) {
+        /* 响应是 {"translation":"译文"} 或 {"data":{"translation":"..."}}；
+         * 先找 translation key，找不到退而求其次找 text。 */
+        joined = JsonKeyString(resp, "translation");
+        if (!joined) joined = JsonKeyString(resp, "text");
     } else { /* TR_GOOGLEV2 */
         joined = JsonKeyString(resp, "translatedText");
     }
+parsed:
     if (!joined || !joined[0]) goto done;
 
     /* Google 原版返回 HTML 实体，需反转义；其它平台返回纯文本，HtmlDecode 无副作用 */
@@ -1259,6 +1686,12 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
         ok = TRUE;
 
 done:
+    if (!ok) {
+        ChatLog(L"TRANSLATE FAIL: provider=%d (resp=%s)",
+               prov, resp ? L"(has resp)" : L"(no resp)");
+    } else {
+        ChatLog(L"TRANSLATE OK: provider=%d -> %ls", prov, dstW);
+    }
     free(utf8); free(esc); free(jesc); free(body);
     free(resp); free(joined); free(dec);
     return ok;
@@ -1273,13 +1706,6 @@ static BOOL HasAsciiLetter(const WCHAR *s)
 {
     for (; *s; ++s)
         if (IsAsciiLetter(*s)) return TRUE;
-    return FALSE;
-}
-
-static BOOL HasCJK(const WCHAR *s)
-{
-    for (; *s; ++s)
-        if (*s >= 0x2E80 && *s <= 0x9FFF) return TRUE;
     return FALSE;
 }
 
@@ -3390,22 +3816,78 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 /* ------------------------------------------------------------------ */
 /* Lua 覆盖层桥接：snapshot(输出) + command(输入)                       */
-/* 文件放在游戏目录，UTF-8。C 只做引擎，Lua 只画 UI。                   */
+/* 文件放在 ini 同目录（= ChaosGame\Config\，与 chat-debug.log 同目录）。*/
+/* 这样 TEMP/TMP 未定义时也能工作，且路径稳定可预期。                    */
 /* ------------------------------------------------------------------ */
 static WCHAR g_bridgeDir[MAX_PATH] = L".";
 static DWORD g_bridgeSnapTick = 0;
 static SRWLOCK g_bridgeLock = SRWLOCK_INIT;
+/* 上一次写出的快照内容指纹：内容没变化时跳过写盘，大幅降低硬盘 IO。 */
+static WCHAR *g_lastSnapBuf = NULL;
+static int    g_lastSnapLen = 0;
 
 static void BridgeInit(void)
 {
+    /* 路径优先级（从最可靠到最兜底）：
+     *   1) ini 同目录（与 chat-debug.log 同目录）——最稳，不依赖任何环境变量
+     *   2) GetEnvironmentVariableW("TEMP")  ——直接读进程环境块（HKCU\Environment 缺失
+     *      时仍能拿到系统合并值；比 GetTempPathW 更可预期）
+     *   3) GetEnvironmentVariableW("TMP")  ——同上
+     *   4) GetTempPathW()                  ——WIN32 通用兜底（内部按 TEMP→TMP→USERPROFILE→
+     *      Windows 目录探测，HKCU\Environment 缺 TEMP 时可能落到 C:\Windows）
+     *   5) 当前目录 "."
+     *
+     * LoadConfig() 在 DllMain 里先于本函数调用，g_iniPath 已就绪。 */
     WCHAR tmp[MAX_PATH];
-    /* 固定用系统 TEMP，C 和 Lua 都能无歧义地拿到同一路径 */
-    if (GetTempPathW(MAX_PATH, tmp) > 0) {
-        wcscpy(g_bridgeDir, tmp);
-        /* 去掉结尾反斜杠，BridgePath 会统一加一个 */
-        size_t n = wcslen(g_bridgeDir);
-        if (n > 0 && g_bridgeDir[n - 1] == L'\\') g_bridgeDir[n - 1] = 0;
+    DWORD n;
+
+    /* 1) ini 同目录 */
+    if (g_iniPath[0]) {
+        const WCHAR *s = wcsrchr(g_iniPath, L'\\');
+        if (s) {
+            int dn = (int)(s - g_iniPath);
+            if (dn > 0 && dn < MAX_PATH) {
+                memcpy(g_bridgeDir, g_iniPath, (size_t)dn * sizeof(WCHAR));
+                g_bridgeDir[dn] = 0;
+                return;
+            }
+        }
     }
+
+    /* 2) GetEnvironmentVariableW("TEMP") ——进程环境块直读，HKCU\Environment 缺失也能用 */
+    n = GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        memcpy(g_bridgeDir, tmp, (size_t)n * sizeof(WCHAR));
+        g_bridgeDir[n] = 0;
+        size_t m = wcslen(g_bridgeDir);
+        if (m > 0 && g_bridgeDir[m - 1] == L'\\') g_bridgeDir[m - 1] = 0;
+        return;
+    }
+
+    /* 3) GetEnvironmentVariableW("TMP") */
+    n = GetEnvironmentVariableW(L"TMP", tmp, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        memcpy(g_bridgeDir, tmp, (size_t)n * sizeof(WCHAR));
+        g_bridgeDir[n] = 0;
+        size_t m = wcslen(g_bridgeDir);
+        if (m > 0 && g_bridgeDir[m - 1] == L'\\') g_bridgeDir[m - 1] = 0;
+        return;
+    }
+
+    /* 4) GetTempPathW ——WIN32 通用兜底（可能落到 C:\Windows） */
+    if (GetTempPathW(MAX_PATH, tmp) > 0) {
+        n = wcslen(tmp);
+        if (n > 0 && n < MAX_PATH) {
+            memcpy(g_bridgeDir, tmp, (size_t)n * sizeof(WCHAR));
+            g_bridgeDir[n] = 0;
+            size_t m = wcslen(g_bridgeDir);
+            if (m > 0 && g_bridgeDir[m - 1] == L'\\') g_bridgeDir[m - 1] = 0;
+            return;
+        }
+    }
+
+    /* 5) 最后兜底：当前目录 "." */
+    wcscpy(g_bridgeDir, L".");
 }
 
 static void BridgePath(const WCHAR *name, WCHAR *out, int cap)
@@ -3423,58 +3905,166 @@ static void WriteUtf8Line(HANDLE h, const WCHAR *s)
     WriteFile(h, "\n", 1, &dummy, NULL);
 }
 
-static void PublishSnapshot(void)
+/* 把快照内容拼成 WCHAR 缓冲（便于和上一次比对指纹）。
+ * 面板关闭（F3 HIDE）时只写状态行，省掉全量聊天记录，大幅降低 IO。 */
+static int BuildSnapshot(WCHAR *out, int cap)
 {
-    WCHAR path[MAX_PATH];
-    HANDLE h;
+    int p = 0;
+    #define APPEND_LINE(...) do { \
+        int _w = _snwprintf(out + p, cap - p, __VA_ARGS__); \
+        if (_w > 0) { p += _w; if (p < cap) out[p++] = L'\n'; } \
+    } while (0)
+
+    /* 第一行固定格式版本号 */
+    APPEND_LINE(L"# ver 1");
+
+    /* P|<桥接目录绝对路径>：告知 Lua 权威路径，用于锁定后续读写位置。
+     * 即使 TEMP/TMP 未定义，Lua 也能从这行拿到和 C 一致的目录。 */
+    APPEND_LINE(L"P|%ls", g_bridgeDir);
+
+    if (!g_luaVisible) {
+        /* 面板关着：仍写完整聊天快照（F3 打开后能看到历史），但靠内容指纹去重：
+         * 没新消息时内容不变，跳过写盘 → IO 接近 0；有新消息时内容变了才写一次。
+         * 不再精简掉 M| 行，避免 F3 打开后聊天历史短暂消失。 */
+    }
+
+    /* 面板开着：写完整快照 */
     int t, i;
-    if (GetTickCount() - g_bridgeSnapTick < 150) return;   /* ~7 Hz 足够 */
-    g_bridgeSnapTick = GetTickCount();
-
-    AcquireSRWLockExclusive(&g_bridgeLock);
-    BridgePath(L"paladins_ime_snapshot.txt", path, MAX_PATH);
-    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
-                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
-    if (h == INVALID_HANDLE_VALUE) { ReleaseSRWLockExclusive(&g_bridgeLock); return; }
-
-    WriteUtf8Line(h, L"# ver 1");
     EnterCriticalSection(&g_msgLock);
     for (t = 0; t < TAB_COUNT; ++t) {
         TabBuf *b = &g_tabs[t];
-        int start = (b->count > MSG_PER_TAB) ? 0 : 0;
         for (i = 0; i < b->count; ++i) {
             Msg *m = TabAt(t, i);
-            WCHAR line[3072];
             const WCHAR *shown = (m->trState == 2 && m->tr[0]) ? m->tr : m->text;
             /* 写 1..5，与 Lua 的 cur_tab 一致 */
-            _snwprintf(line, 3072, L"M|%d|%d|%d|%ls|%ls|%ls|%d",
+            APPEND_LINE(L"M|%d|%d|%d|%ls|%ls|%ls|%d",
                        t + 1, (int)m->id, m->out ? 1 : 0, m->sender, m->target, shown, m->trState);
-            line[3071] = 0;
-            WriteUtf8Line(h, line);
         }
-        (void)start;
     }
     LeaveCriticalSection(&g_msgLock);
 
     /* 私聊对象列表：W|名字，供 Lua 画下拉 */
     EnterCriticalSection(&g_msgLock);
     for (i = 0; i < g_whisperRecentCount && i < MAX_WHISPER_RECENT; ++i) {
-        WCHAR line[MAX_REPLY + 16];
-        _snwprintf(line, MAX_REPLY + 16, L"W|%ls", g_whisperRecent[i]);
-        line[MAX_REPLY + 15] = 0;
-        WriteUtf8Line(h, line);
+        APPEND_LINE(L"W|%ls", g_whisperRecent[i]);
     }
     LeaveCriticalSection(&g_msgLock);
 
+    /* S|<active 0/1>|<visible 0/1>|<curTab 1..5> */
+    APPEND_LINE(L"S|%d|%d|%d",
+               g_active ? 1 : 0, g_luaVisible ? 1 : 0, g_curTab + 1);
+
+    /* 翻译接口候选列表：T|<activeKey>|key:label:filled|... */
     {
-        WCHAR line[256];
-        /* S|<active 0/1>|<visible 0/1>|<curTab 1..5> */
-        _snwprintf(line, 256, L"S|%d|%d|%d",
-                   g_active ? 1 : 0, g_luaVisible ? 1 : 0, g_curTab + 1);
-        line[255] = 0;
-        WriteUtf8Line(h, line);
+        WCHAR tline[2048];
+        int tp = 0;
+        int w;
+        w = _snwprintf(tline + tp, 2048 - tp, L"T|%ls|", g_trActiveKeyW);
+        if (w > 0) tp += w;
+        EnterCriticalSection(&g_trListLock);
+        for (i = 0; i < g_trProviderCount && tp < 2000; ++i) {
+            WCHAR lbl[64];
+            wcsncpy(lbl, g_trProviders[i].label, 63); lbl[63] = 0;
+            for (WCHAR *c = lbl; *c; ++c) if (*c == L'|') *c = L'｜';
+            w = _snwprintf(tline + tp, 2048 - tp, L"%ls:%ls:%d%s",
+                           g_trProviders[i].key, lbl,
+                           g_trProviders[i].filled ? 1 : 0,
+                           (i + 1 < g_trProviderCount) ? L"|" : L"");
+            if (w > 0) tp += w;
+        }
+        LeaveCriticalSection(&g_trListLock);
+        if (tp > 0) { tline[tp] = 0; APPEND_LINE(L"%ls", tline); }
+    }
+    #undef APPEND_LINE
+    return p;
+}
+
+static void PublishSnapshot(void)
+{
+    WCHAR path[MAX_PATH];
+    HANDLE h;
+    WCHAR buf[40960];   /* 快照缓冲（~40K WCHAR = 80KB，够装全量） */
+    int len;
+    if (GetTickCount() - g_bridgeSnapTick < 150) return;   /* ~7 Hz 节流 */
+    g_bridgeSnapTick = GetTickCount();
+
+    AcquireSRWLockExclusive(&g_bridgeLock);
+
+    /* 拼内容 + 和上一次指纹比对：没变就跳过写盘（大幅降 IO） */
+    len = BuildSnapshot(buf, (int)(sizeof(buf)/sizeof(buf[0])) - 1);
+    if (len == g_lastSnapLen && g_lastSnapBuf &&
+        memcmp(buf, g_lastSnapBuf, (size_t)len * sizeof(WCHAR)) == 0) {
+        ReleaseSRWLockExclusive(&g_bridgeLock);
+        return;
+    }
+    /* 内容变了：更新指纹并写盘 */
+    {
+        WCHAR *nb = (WCHAR*)realloc(g_lastSnapBuf, (size_t)(len + 1) * sizeof(WCHAR));
+        if (nb) {
+            g_lastSnapBuf = nb;
+            memcpy(g_lastSnapBuf, buf, (size_t)len * sizeof(WCHAR));
+            g_lastSnapBuf[len] = 0;
+            g_lastSnapLen = len;
+        }
+    }
+
+    BridgePath(L"paladins_ime_snapshot.txt", path, MAX_PATH);
+    /* 去掉 FILE_FLAG_WRITE_THROUGH：让 OS 缓存写盘，避免每次都强制刷盘放大 IO。 */
+    h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) { ReleaseSRWLockExclusive(&g_bridgeLock); return; }
+
+    /* 把 WCHAR 缓冲转 UTF-8 逐行写出 */
+    {
+        WCHAR *p = buf;
+        WCHAR *end = buf + len;
+        while (p < end) {
+            WCHAR *nl = p;
+            while (nl < end && *nl != L'\n') ++nl;
+            WCHAR save = *nl; *nl = 0;
+            WriteUtf8Line(h, p);
+            *nl = save;
+            p = nl + 1;
+        }
     }
     CloseHandle(h);
+
+    /* 同时把桥接目录路径写到一个"指路文件" paladins_ime_bridge.txt。
+     * Lua 沙箱可能不允许 ffi.load("kernel32")，无法自己推导 Config 目录；
+     * 这个指路文件让 Lua 在 TEMP/cwd 等任意位置都能找到桥接目录。
+     * 文件内容只有一行：桥接目录绝对路径。 */
+    {
+        static DWORD lastBridgeTick = 0;
+        /* 指路文件只在启动时写一次（或路径变化时），不随每帧快照写盘。 */
+        if (GetTickCount() - lastBridgeTick > 5000 || lastBridgeTick == 0) {
+            lastBridgeTick = GetTickCount();
+            /* 写到 ini 同目录 */
+            BridgePath(L"paladins_ime_bridge.txt", path, MAX_PATH);
+            HANDLE hb = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hb != INVALID_HANDLE_VALUE) {
+                WriteUtf8Line(hb, g_bridgeDir);
+                CloseHandle(hb);
+            }
+            /* 同时写到 TEMP（兜底，Lua 从 TEMP 也能找到） */
+            WCHAR tmp[MAX_PATH];
+            if (GetEnvironmentVariableW(L"TEMP", tmp, MAX_PATH) > 0 ||
+                GetEnvironmentVariableW(L"TMP", tmp, MAX_PATH) > 0 ||
+                GetTempPathW(MAX_PATH, tmp) > 0) {
+                size_t tn = wcslen(tmp);
+                if (tn > 0 && tn < MAX_PATH) {
+                    if (tmp[tn-1] == L'\\') tmp[tn-1] = 0;
+                    _snwprintf(path, MAX_PATH, L"%ls\\paladins_ime_bridge.txt", tmp);
+                    hb = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ, NULL,
+                                     CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                    if (hb != INVALID_HANDLE_VALUE) {
+                        WriteUtf8Line(hb, g_bridgeDir);
+                        CloseHandle(hb);
+                    }
+                }
+            }
+        }
+    }
     ReleaseSRWLockExclusive(&g_bridgeLock);
 }
 
@@ -3613,6 +4203,62 @@ static void ProcessBridgeCommands(void)
                     g_luaEditTick = GetTickCount();
                     /* 激活态下实时跟随 ImGui 输入框位置 */
                     if (g_active) LuaEditShow(TRUE);
+                }
+            } else if (_wcsnicmp(line, L"SETTRANSL|", 10) == 0) {
+                /* Lua → C：实时切换翻译接口。
+                 * 格式：SETTRANSL|provider_key
+                 * 1) 校验 key 在候选列表里且 filled=TRUE；
+                 * 2) 调 ApplyTrProviderKey 切换 g_trProvider；
+                 * 3) 写回 ini [translate] provider= 行（下次启动保持）；
+                 * 4) 清空翻译缓存，让下一次翻译用新接口。 */
+                WCHAR key[40] = L"";
+                wcsncpy(key, line + 10, 39); key[39] = 0;
+                /* 去掉可能的尾部空白 */
+                size_t kl = wcslen(key);
+                while (kl > 0 && (key[kl-1] == L' ' || key[kl-1] == L'\t' ||
+                                  key[kl-1] == L'\r' || key[kl-1] == L'\n')) {
+                    key[--kl] = 0;
+                }
+                if (kl > 0) {
+                    BOOL ok = FALSE;
+                    EnterCriticalSection(&g_trListLock);
+                    for (int i = 0; i < g_trProviderCount; ++i) {
+                        if (!_wcsicmp(g_trProviders[i].key, key) && g_trProviders[i].filled) {
+                            ok = TRUE;
+                            break;
+                        }
+                    }
+                    LeaveCriticalSection(&g_trListLock);
+                    if (ok && ApplyTrProviderKey(key)) {
+                        /* 写回 ini 的 provider= 行（不写 url/key，保留用户原配置） */
+                        WritePrivateProfileStringW(L"translate", L"provider",
+                                                   g_trActiveKeyW, g_iniPath);
+                        /* 清空输入翻译缓存：g_srcText/g_dstText/g_doneGen 全清，
+                         * 避免旧接口的译文被当成新接口的缓存命中。 */
+                        EnterCriticalSection(&g_trLock);
+                        g_srcText[0] = 0;
+                        g_dstText[0] = 0;
+                        g_doneGen = 0;
+                        g_showingTr = FALSE;
+                        g_shownTrText[0] = 0;
+                        LeaveCriticalSection(&g_trLock);
+                        /* 把所有 trState=2 的已翻译消息重置为 0（待重新翻译），
+                         * 这样聊天流翻译线程会用新接口重翻历史消息。 */
+                        EnterCriticalSection(&g_msgLock);
+                        for (int t = 0; t < TAB_COUNT; ++t) {
+                            TabBuf *b = &g_tabs[t];
+                            for (int i = 0; i < b->count; ++i) {
+                                Msg *m = TabAt(t, i);
+                                if (m->trState == 2 || m->trState == 3) m->trState = 0;
+                            }
+                            b->dirty = TRUE;
+                        }
+                        LeaveCriticalSection(&g_msgLock);
+                        if (g_chatTrEvt) SetEvent(g_chatTrEvt);
+                        g_bridgeSnapTick = 0;   /* 立刻发新版快照给 Lua */
+                        ChatLog(L"SETTRANSL: provider -> %ls", g_trActiveKeyW);
+                        InvalidatePanel();
+                    }
                 }
             }
         }
@@ -3826,6 +4472,7 @@ static DWORD WINAPI WorkerThread(LPVOID arg)
 
     ChatInit(g_hInst, g_iniPath, g_hPanel);
     ChatLog(L"config=%ls", g_iniPath);
+    ChatLog(L"bridge dir=%ls （快照/命令文件目录）", g_bridgeDir);
     ChatLog(L"hotkey mods=%u vk=%u", g_mods, g_vk);
 
     /* lua 模式：隐藏 panel 本体，但保留 EDIT（它会被移到 ImGui 输入框占位处）。
@@ -3900,6 +4547,17 @@ static DWORD WINAPI WorkerThread(LPVOID arg)
         } else {
             Sleep(8);   /* 无消息时短暂让出 CPU，约 125Hz 轮询足够跟上 ImGui 帧 */
         }
+        /* Lua 模式下全局检测 Tab 键：输入框有焦点时 C overlay 窗口收不到 WM_KEYDOWN，
+         * 用 GetAsyncKeyState 边沿检测替代。排除 Alt+Tab（系统焦点切换）。 */
+        if (g_luaUi && g_active && g_trEnabled && g_hEdit && IsWindow(g_hEdit)) {
+            static BOOL wasTabDown = FALSE;
+            BOOL tabDown = (GetAsyncKeyState(VK_TAB) & 0x8000) != 0;
+            BOOL altTab = (GetKeyState(VK_MENU) & 0x8000) != 0;
+            if (tabDown && !wasTabDown && !altTab) {
+                OnTabKey();
+            }
+            wasTabDown = tabDown;
+        }
         ProcessBridgeCommands();   /* Lua → C：EDIT| 坐标 / 切 Tab / 发送 */
         RecoverEditFocus();        /* Win+D/ALT+TAB 回游戏后恢复 EDIT 键盘焦点 */
         PublishSnapshot();         /* C → Lua：聊天记录（内部 150ms 节流） */
@@ -3933,6 +4591,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         g_hInst = hinst;
         InitializeCriticalSection(&g_trLock);
         InitializeCriticalSection(&g_msgLock);
+        InitializeCriticalSection(&g_trListLock);   /* 翻译接口候选列表锁，LoadConfig 内部会用到 */
         LoadConfig();
         BridgeInit();   /* 桥接路径：只调 GetTempPathW，loader-lock 安全 */
         /* 绝不在 DllMain 里建窗口/抢焦点——只起线程，规避 loader lock 与卡死 */

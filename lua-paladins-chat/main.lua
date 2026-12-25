@@ -20,10 +20,171 @@ local function log(fmt, ...)
     tempest.log(string.format("[%s] " .. fmt, MOD, ...))
 end
 
-local base = os.getenv("TEMP") or os.getenv("TMP") or "."
-base = base:gsub("\\+$", "")
-local PATH_SNAP = base .. "\\paladins_ime_snapshot.txt"
-local PATH_CMD = base .. "\\paladins_ime_command.txt"
+-- 桥接文件路径：优先从快照 P| 行锁定权威路径；首次探测用多候选列表。
+-- C 端把桥接文件写到 ini 同目录（= ChaosGame\Config\，与 chat-debug.log 同目录），
+-- 这样 TEMP/TMP 未定义时也能工作。Lua 用 FFI 拿 cwd 和 TEMP 构建候选列表。
+local ffi_ok, ffi_C = pcall(ffi.C)
+local kernel32 = nil
+do
+    local ok, k = pcall(ffi.load, "kernel32")
+    if ok then
+        kernel32 = k
+        pcall(ffi.cdef, [[
+            DWORD GetCurrentDirectoryW(DWORD nBufferLength, LPWSTR lpBuffer);
+            DWORD GetTempPathW(DWORD nBufferLength, LPWSTR lpBuffer);
+            DWORD GetModuleFileNameW(HMODULE hModule, LPWSTR lpFilename, DWORD nSize);
+        ]])
+    end
+end
+
+-- 把 WCHAR 路径转成 Lua 字符串：逐 WCHAR 取低字节（ASCII 路径够用，
+-- Paladins 的 Config 目录一般无中文；若有中文路径后续可换 UTF-16→UTF-8 转换）。
+local function wbuf_to_str(buf, nchars)
+    local t = {}
+    for i = 0, nchars - 1 do
+        local c = buf[i]
+        if c == 0 then break end
+        t[#t + 1] = string.char(c % 256)  -- 仅处理 ASCII 路径部分
+    end
+    return table.concat(t)
+end
+
+-- 用 GetModuleFileNameW(NULL, ...) 拿游戏 exe 完整路径（最可靠，不依赖 cwd）。
+-- exe 在 Binaries\Win64\Paladins.exe，Config 在 ..\..\ChaosGame\Config。
+local function get_exe_dir()
+    if not kernel32 then return nil end
+    local buf = ffi.new("WCHAR[1024]")
+    local n = kernel32.GetModuleFileNameW(nil, buf, 1024)
+    if n > 0 and n < 1024 then
+        local full = wbuf_to_str(buf, n)
+        -- 去掉 exe 文件名，取目录
+        local dir = full:match("^(.*)\\[^\\]*$")
+        return dir
+    end
+    return nil
+end
+
+local function ffi_getcwd_ascii()
+    if not kernel32 then return nil end
+    local buf = ffi.new("WCHAR[260]")
+    local n = kernel32.GetCurrentDirectoryW(260, buf)
+    if n > 0 and n < 260 then return wbuf_to_str(buf, n) end
+    return nil
+end
+
+local function ffi_gettemp_ascii()
+    if not kernel32 then return nil end
+    local buf = ffi.new("WCHAR[260]")
+    local n = kernel32.GetTempPathW(260, buf)
+    if n > 0 and n < 260 then return wbuf_to_str(buf, n) end
+    return nil
+end
+
+-- 候选路径列表：按优先级排列，第一个能打开快照的胜出。
+-- 1) P| 行锁定的权威路径（一旦设置就固定）
+-- 2) 从 exe 路径推导 Config 目录（最可靠，不依赖 cwd）
+-- 3) cwd 的常见相对位置（兜底）
+-- 4) cwd 本身
+-- 5) TEMP（旧版本兼容）
+local locked_bridge_dir = nil   -- 从快照 P| 行锁定的权威路径
+local function build_candidates()
+    local cands = {}
+    if locked_bridge_dir then cands[#cands + 1] = locked_bridge_dir end
+
+    -- 2) 从 exe 路径推导：exe 在 Binaries\Win64\，Config 在 ..\..\ChaosGame\Config
+    local exe_dir = get_exe_dir()
+    if exe_dir then
+        cands[#cands + 1] = exe_dir .. "\\..\\..\\ChaosGame\\Config"
+        cands[#cands + 1] = exe_dir .. "\\..\\..\\..\\ChaosGame\\Config"
+    end
+
+    -- 3) cwd 的常见相对位置
+    local cwd = ffi_getcwd_ascii() or "."
+    cands[#cands + 1] = cwd .. "\\..\\..\\Config"           -- ChaosGame\Binaries\Win64 -> ChaosGame\Config
+    cands[#cands + 1] = cwd .. "\\..\\..\\..\\ChaosGame\\Config"
+    cands[#cands + 1] = cwd                                   -- exe 目录
+
+    -- 4) TEMP（旧版本兼容）
+    local tmp = ffi_gettemp_ascii() or os.getenv("TEMP") or os.getenv("TMP")
+    if tmp then
+        tmp = tmp:gsub("\\+$", "")
+        cands[#cands + 1] = tmp
+    end
+    return cands
+end
+
+local PATH_SNAP = nil   -- 每次轮询时根据候选列表解析
+local PATH_CMD = nil
+local diag_resolved = false   -- 只打一次诊断日志
+
+-- 读指路文件 paladins_ime_bridge.txt（C 端写到 TEMP 和 ini 同目录）。
+-- 文件内容只有一行：桥接目录绝对路径。Lua 沙箱可能不允许 ffi.load("kernel32")，
+-- 无法自己推导 Config 目录，所以靠这个指路文件。
+local function read_bridge_pointer()
+    local tmp = os.getenv("TEMP") or os.getenv("TMP") or "."
+    local cands = {
+        tmp .. "\\paladins_ime_bridge.txt",
+        ".\\paladins_ime_bridge.txt",
+        "paladins_ime_bridge.txt",
+    }
+    for _, p in ipairs(cands) do
+        local f = io.open(p, "r")
+        if f then
+            local dir = f:read("*l")
+            f:close()
+            if dir and dir ~= "" then
+                dir = dir:gsub("\\+$", "")
+                return dir
+            end
+        end
+    end
+    return nil
+end
+
+local function resolve_bridge_paths()
+    -- 优先读指路文件（C 端写到 TEMP 和 ini 同目录）
+    local pointer = read_bridge_pointer()
+    if pointer then
+        local snap = pointer .. "\\paladins_ime_snapshot.txt"
+        local f = io.open(snap, "r")
+        if f then
+            f:close()
+            PATH_SNAP = snap
+            PATH_CMD = pointer .. "\\paladins_ime_command.txt"
+            if not diag_resolved then
+                log("bridge resolved via pointer: %s", pointer)
+                diag_resolved = true
+            end
+            return true
+        end
+    end
+
+    -- 兜底：候选路径列表探测
+    local cands = build_candidates()
+    for idx, dir in ipairs(cands) do
+        local snap = dir .. "\\paladins_ime_snapshot.txt"
+        local f = io.open(snap, "r")
+        if f then
+            f:close()
+            PATH_SNAP = snap
+            PATH_CMD = dir .. "\\paladins_ime_command.txt"
+            if not diag_resolved then
+                log("bridge resolved: cand[%d]=%s -> %s", idx, dir, snap)
+                diag_resolved = true
+            end
+            return true
+        else
+            if not diag_resolved then
+                log("bridge miss: cand[%d]=%s", idx, dir)
+            end
+        end
+    end
+    if not diag_resolved then
+        log("bridge ALL CANDIDATES MISSED; pointer=%s cwd=%s temp=%s",
+            tostring(pointer), tostring(ffi_getcwd_ascii()), tostring(ffi_gettemp_ascii()))
+    end
+    return false
+end
 
 local TABS = { "系统", "组队", "队伍", "私聊", "综合" }
 local ALL_TAB = 5
@@ -131,6 +292,13 @@ local whisper_candidates = {}    -- 最近私聊 + 在线好友合并后的候�
 local whisper_picker_open = false
 local stick_bottom = true        -- 聊天流是否跟随最新（用户上滚后暂停）
 
+-- ---- 翻译接口下拉菜单（来自 C 快照 T| 行）----
+-- tr_providers: { {key=, label=, filled=bool}, ... }；tr_active_key: 当前选中的 key
+-- C 端快照格式：T|<activeKey>|key1:label1:filled1|key2:label2:filled2|...
+local tr_providers = {}
+local tr_active_key = ""
+local tr_picker_open = false     -- 下拉菜单是否展开
+
 -- ---- 在线好友读取：精简自 simple-chat-scripts/lib/friends.lua ----
 local UPTRP = ffi.typeof("uintptr_t *")
 local function ptr_at(a)
@@ -180,36 +348,77 @@ end
 
 -- 快照：M|tab|id|out|sender|target|text|trState ；S|active|curTab|...
 local function parse_snapshot()
+    -- 首次或路径未锁定时，先按候选列表探测快照文件位置。
+    if not PATH_SNAP then
+        if not resolve_bridge_paths() then return end
+    end
     local f = io.open(PATH_SNAP, "r")
-    if not f then return end
+    if not f then
+        -- 上次能打开现在打不开了（目录被切走）：清掉路径，下一帧重新探测
+        PATH_SNAP = nil
+        PATH_CMD = nil
+        return
+    end
     local fresh = {}
     local fresh_whisper = {}
     for line in f:lines() do
+        -- P|<桥接目录绝对路径>：C 告知权威路径，Lua 锁定后续读写位置。
+        local pDir = line:match("^P|(.*)$")
+        if pDir then
+            pDir = pDir:gsub("\\+$", "")
+            if pDir ~= "" and pDir ~= locked_bridge_dir then
+                locked_bridge_dir = pDir
+                -- 立即切到权威路径（不等下一帧）
+                PATH_SNAP = pDir .. "\\paladins_ime_snapshot.txt"
+                PATH_CMD = pDir .. "\\paladins_ime_command.txt"
+            end
+        else
         local active, visible = line:match("^S|(%d+)|(%d+)")
         if active then
             state_active = (active == "1")
             state_visible = (visible ~= "0")
         else
-            local name = line:match("^W|([^|]*)$")
-            if name and name ~= "" then
-                local dup = false
-                for _, n in ipairs(fresh_whisper) do if n == name then dup = true; break end end
-                if not dup then fresh_whisper[#fresh_whisper + 1] = name end
+            -- T|activeKey|key1:label1:filled1|key2:label2:filled2|...
+            local tHead = line:match("^T|([^|]*)|(.*)$")
+            if tHead then
+                tr_active_key = tHead
+                local fresh_providers = {}
+                for seg in line:sub(#("T|" .. tHead .. "|") + 1):gmatch("([^|]*)") do
+                    if seg and seg ~= "" then
+                        local key, label, filled = seg:match("^([^:]*):([^:]*):(%d+)$")
+                        if key then
+                            fresh_providers[#fresh_providers + 1] = {
+                                key = key,
+                                label = label,
+                                filled = (filled == "1"),
+                            }
+                        end
+                    end
+                end
+                if #fresh_providers > 0 then tr_providers = fresh_providers end
             else
-                local tabStr, id, out, sender, target, rest =
-                    line:match("^M|(%d+)|(%d+)|(%d+)|([^|]*)|([^|]*)|(.*)$")
-                if tabStr then
-                    local text = rest:match("^(.*)|%d+$") or rest
-                    fresh[#fresh + 1] = {
-                        tab = tonumber(tabStr) or 1,
-                        id = tonumber(id) or 0,
-                        out = out == "1",
-                        sender = sender or "",
-                        target = target or "",
-                        text = text or "",
-                    }
+                local name = line:match("^W|([^|]*)$")
+                if name and name ~= "" then
+                    local dup = false
+                    for _, n in ipairs(fresh_whisper) do if n == name then dup = true; break end end
+                    if not dup then fresh_whisper[#fresh_whisper + 1] = name end
+                else
+                    local tabStr, id, out, sender, target, rest =
+                        line:match("^M|(%d+)|(%d+)|(%d+)|([^|]*)|([^|]*)|(.*)$")
+                    if tabStr then
+                        local text = rest:match("^(.*)|%d+$") or rest
+                        fresh[#fresh + 1] = {
+                            tab = tonumber(tabStr) or 1,
+                            id = tonumber(id) or 0,
+                            out = out == "1",
+                            sender = sender or "",
+                            target = target or "",
+                            text = text or "",
+                        }
+                    end
                 end
             end
+        end
         end
     end
     f:close()
@@ -224,6 +433,7 @@ local function parse_snapshot()
 end
 
 local function write_command(cmd)
+    if not PATH_CMD then return end   -- 路径未锁定时不写（等下一帧 parse_snapshot 锁定）
     local tmp = PATH_CMD .. ".tmp"
     local f = io.open(tmp, "w")
     if not f then return end
@@ -519,6 +729,50 @@ local function draw()
             end
             C.igNewLine()
 
+            -- 翻译接口下拉：内置 3 个免费接口 + ini providers= 行列出的接口。
+            -- 未填 key 的 ini 接口标"（未填api）"且禁用；选中即发 SETTRANSL|key 实时切换。
+            do
+                C.igGetCursorScreenPos(out)
+                local px, py = out.x, out.y
+                local ph = 20 * s
+                -- 当前选中项的显示名
+                local cur_label = "翻译接口: (无)"
+                for _, p in ipairs(tr_providers) do
+                    if p.key == tr_active_key then cur_label = "翻译接口: " .. p.label; break end
+                end
+                local pickerW = math.max(200 * s, math.min(contentW - 20 * s, 360 * s))
+                if C.igButton(cur_label .. " ##tr_pick", vec(v1, pickerW, ph)) then
+                    tr_picker_open = not tr_picker_open
+                end
+                if tr_picker_open then
+                    C.igSetNextWindowPos(vec(v1, px, py + ph + 2 * s), ui.Cond.Always, vec(v2, 0, 0))
+                    local menuH = math.min(#tr_providers * (ph + 2 * s) + 10 * s, 300 * s)
+                    if C.igBegin("##tr_picker", nil, bor(ui.WindowFlags.NoTitleBar or 0,
+                            ui.WindowFlags.NoMove or 0, ui.WindowFlags.NoResize or 0,
+                            ui.WindowFlags.NoSavedSettings or 0, ui.WindowFlags.ToolWindow or 0)) then
+                        C.igTextUnformatted("翻译接口（实时切换）:", nil)
+                        for _, p in ipairs(tr_providers) do
+                            local item_label
+                            if p.filled then
+                                item_label = (p.key == tr_active_key and "[v] " or "") .. p.label
+                            else
+                                item_label = p.label .. " （未填api）"
+                            end
+                            -- 统一用 igButton 渲染（保证所有项高度/宽度/居中一致）。
+                            -- 未填 api 的项：按钮仍渲染，但 clicked 不触发切换（视觉上是可点按钮但无动作）。
+                            local clicked = C.igButton(item_label, vec(v1, pickerW - 16 * s, ph))
+                            if clicked and p.filled then
+                                write_command("SETTRANSL|" .. p.key)
+                                tr_picker_open = false
+                                log("switch translate provider -> %s", p.key)
+                            end
+                        end
+                    end
+                    C.igEnd()
+                end
+            end
+            C.igNewLine()
+
             -- 私聊标签：用一个按钮做下拉；列表里有最近私聊 + 在线好友。
             if cur_tab == 4 then
                 C.igGetCursorScreenPos(out)
@@ -748,7 +1002,7 @@ end
 -- 常驻注册，整个 mod 生命周期内不 ui.off_draw：让 1.1.3+/1.1.4 始终构建 ImGui 帧并喂鼠标消息。
 ui.on_draw(draw_runtime_frame)
 
-log("loaded; key=%s base=%s (native-edit overlay mode)", tostring(cfg.key), base)
+log("loaded; key=%s (native-edit overlay mode)", tostring(cfg.key))
 pcall(function()
     if type(memory) == "table" and type(memory.scan) == "function" then
         init_friend_reader(os.clock() + 1)
