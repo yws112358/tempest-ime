@@ -914,17 +914,21 @@ static void MD5Update(MD5Ctx *m, const unsigned char *p, size_t n)
 }
 static void MD5Final(MD5Ctx *m, unsigned char out[16])
 {
-    unsigned long bits = m->len * 8;
+    unsigned long long bits = (unsigned long long)m->len * 8;
     unsigned char pad = 0x80;
     MD5Update(m, &pad, 1);
     pad = 0;
     while ((m->len & 63) != 56) MD5Update(m, &pad, 1);
-    MD5Update(m, (const unsigned char*)&bits, 4);   /* 小端：低 4 字节先写 */
+    /* MD5 规范：长度字段为 8 字节小端（64 位）。之前只写了 4 字节，
+     * 导致最终块没填满 64 字节，MD5Transform 不触发，结果完全错误。 */
+    unsigned char lenBytes[8];
+    for (int i = 0; i < 8; ++i) lenBytes[i] = (unsigned char)(bits >> (i * 8));
+    MD5Update(m, lenBytes, 8);
     for (int i = 0; i < 4; ++i) {
-        out[i * 4 + 0] = (unsigned char)(m->a >> (i * 8));
-        out[i * 4 + 1] = (unsigned char)(m->b >> (i * 8));
-        out[i * 4 + 2] = (unsigned char)(m->c >> (i * 8));
-        out[i * 4 + 3] = (unsigned char)(m->d >> (i * 8));
+        out[0*4 + i] = (unsigned char)(m->a >> (i * 8));
+        out[1*4 + i] = (unsigned char)(m->b >> (i * 8));
+        out[2*4 + i] = (unsigned char)(m->c >> (i * 8));
+        out[3*4 + i] = (unsigned char)(m->d >> (i * 8));
     }
 }
 #define MD5_FF(a,b,c,d,x,s,ac) do { \
@@ -1072,7 +1076,7 @@ static char *HttpPostJson(const char *body, DWORD bodyLen, const WCHAR *urlOverr
             APPEND_STR(g_trKeyW);
             break;
         case TR_BAIDU:
-            APPEND_LIT(L"Content-Type: application/x-www-form-urlencoded");
+            APPEND_LIT(L"Content-Type: application/x-www-form-urlencoded\r\n");
             break;
         case TR_MICROSOFT:
             APPEND_LIT(L"Content-Type: application/json\r\n");
@@ -1428,6 +1432,14 @@ static BOOL HasCJK(const WCHAR *s)
     return FALSE;
 }
 
+/* 含西里尔字母（俄/乌/保等语言的字符范围） */
+static BOOL HasCyrillic(const WCHAR *s)
+{
+    for (; *s; ++s)
+        if ((*s >= 0x0400 && *s <= 0x04FF) || (*s >= 0x0500 && *s <= 0x052F)) return TRUE;
+    return FALSE;
+}
+
 static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
                               const WCHAR *fromW, const WCHAR *toW)
 {
@@ -1467,9 +1479,10 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
     if (prov == TR_MSFREE && _stricmp(fromA, "auto") == 0) fromA[0] = 0;
     /* Google 免费 web：auto 用 "auto" 即可（不省略），zh-CN 保持 */
     /* Volcengine CRX 端点不支持 auto 自动检测（实测返回 not_lang 不翻译）：
-     * 从文本内容判断源语言——含 CJK 字符当 zh，否则当 en。 */
+     * 从文本内容判断源语言——含 CJK → zh，含西里尔字母 → ru，否则 → en。 */
     if (prov == TR_VOLCFREE && _stricmp(fromA, "auto") == 0) {
         if (HasCJK(srcW)) strcpy(fromA, "zh");
+        else if (HasCyrillic(srcW)) strcpy(fromA, "ru");
         else strcpy(fromA, "en");
     }
     /* Volcengine 目标语言归一化：zh-CN → zh */
@@ -1523,7 +1536,9 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
             snprintf(body, need, "{%s\"target\":\"%s\",\"q\":\"%s\"}", srcPart, toA, jesc);
         }
     } else if (prov == TR_BAIDU) {
-        /* 百度：q=URLENCODE(text)&from=&to=&appid=&salt=&sign=MD5(appid+q+salt+key) */
+        /* 百度：q=URLENCODE(text)&from=&to=&appid=&salt=&sign=MD5(appid+q_raw+salt+key)
+         * 注意：签名必须用【原始文本 q_raw】，不是 URLENCODE 后的 qenc！
+         * 这是百度官方文档明确要求的，之前代码用 qenc 导致 Invalid Sign (54001)。 */
         char salt[32];
         char signSrc[2048];
         char appIdA[128], keyA[128];
@@ -1533,8 +1548,16 @@ static BOOL TranslateChunkAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
         WideToAscii(g_trKeyW, keyA, sizeof(keyA));
         qenc = UrlEncode(utf8);
         if (!qenc) goto done;
-        snprintf(signSrc, sizeof(signSrc), "%s%s%s%s", appIdA, qenc, salt, keyA);
+        /* 签名用原始 UTF-8 文本（utf8），不是 URLENCODE 后的 qenc */
+        snprintf(signSrc, sizeof(signSrc), "%s%s%s%s", appIdA, utf8, salt, keyA);
         sign = Md5Hex(signSrc);
+        /* 诊断：把签名源串和最终签名打到日志，定位 Invalid Sign */
+        {
+            WCHAR wbuf[1024];
+            _snwprintf(wbuf, 1023, L"baidu signSrc=appid=%hs|q=%hs|salt=%hs|key=%hs -> sign=%hs",
+                       appIdA, utf8, salt, keyA, sign ? sign : "(null)");
+            ChatLog(wbuf);
+        }
         if (!sign) { free(qenc); goto done; }
         {
             size_t need = strlen(qenc) + strlen(appIdA) + strlen(salt) + strlen(sign) + 96;
@@ -1687,8 +1710,19 @@ parsed:
 
 done:
     if (!ok) {
-        ChatLog(L"TRANSLATE FAIL: provider=%d (resp=%s)",
-               prov, resp ? L"(has resp)" : L"(no resp)");
+        /* 把响应前 200 字节写日志，方便定位百度/Google 等 API 返回的错误码 */
+        if (resp) {
+            char snippet[256];
+            int n = (int)strlen(resp);
+            if (n > 200) n = 200;
+            memcpy(snippet, resp, n); snippet[n] = 0;
+            /* 转 UTF-8 为宽字符写日志 */
+            WCHAR ws[512];
+            MultiByteToWideChar(CP_UTF8, 0, snippet, -1, ws, 511);
+            ChatLog(L"TRANSLATE FAIL: provider=%d resp=%ls", prov, ws);
+        } else {
+            ChatLog(L"TRANSLATE FAIL: provider=%d (no resp)", prov);
+        }
     } else {
         ChatLog(L"TRANSLATE OK: provider=%d -> %ls", prov, dstW);
     }
@@ -1709,14 +1743,19 @@ static BOOL HasAsciiLetter(const WCHAR *s)
     return FALSE;
 }
 
-/* 多语言门槛：需要翻译的条件是 —— 源语非 auto 匹配目标，或 auto 模式下不是纯中文/纯 emoji */
+/* 多语言门槛：需要翻译的条件是 —— 含 CJK、含西里尔字母、或非纯 ASCII（含其他非英语言） */
 static BOOL NeedsInputTranslation(const WCHAR *src)
 {
     if (!src || !src[0]) return FALSE;
     if (wcslen(src) < 2) return FALSE;
     if (wcsstr(src, L"http://") || wcsstr(src, L"https://")) return FALSE;
-    /* auto→en 或 zh→en：有任何 CJK 字符就翻 */
-    return HasCJK(src);
+    /* 含 CJK（中/日/韩）、含西里尔字母（俄/乌等）、或非纯 ASCII 字母 → 需要翻译 */
+    if (HasCJK(src)) return TRUE;
+    if (HasCyrillic(src)) return TRUE;
+    /* 纯拉丁字母但含重音/其他 Unicode 字符（法语 é、德语 ä 等）也翻 */
+    for (const WCHAR *p = src; *p; ++p)
+        if (*p > 127) return TRUE;
+    return FALSE;
 }
 
 static BOOL TranslateTextAs(const WCHAR *srcW, WCHAR *dstW, int dstCch,
@@ -1936,9 +1975,15 @@ static BOOL NeedTranslation(const WCHAR *s)
 {
     if (!s || !s[0]) return FALSE;
     if (wcslen(s) < 3) return FALSE;
-    if (HasCJK(s)) return FALSE;
+    if (HasCJK(s)) return FALSE;            // 含中文 → 已是中文，不翻
     if (wcsstr(s, L"http://") || wcsstr(s, L"https://")) return FALSE;
-    return HasAsciiLetter(s);
+    // 含 ASCII 字母（英文等拉丁语言）或西里尔字母（俄语等）→ 需要翻译
+    if (HasAsciiLetter(s)) return TRUE;
+    if (HasCyrillic(s)) return TRUE;
+    // 其他非 ASCII 字符（法语 é、德语 ä 等）也翻
+    for (const WCHAR *p = s; *p; ++p)
+        if (*p > 127) return TRUE;
+    return FALSE;
 }
 
 static BOOL AcceptLine(const ChatLine *l, int tab)
